@@ -1,0 +1,275 @@
+# -*- coding: utf-8 -*-
+"""
+Parameterize.FCMacro
+FreeCAD 1.0.2+
+
+Binds PartDesign dimensions back to a spreadsheet by setting Expressions on:
+  - Sketcher dimensional constraints (driving constraints)
+  - Pad/Pocket properties (Length, Length2, Offset)
+
+This macro relies on stable IDs written by Populate_Spreadsheet.FCMacro:
+
+Column C (ID) formats:
+  BODY|<BodyName>
+  SKC|<BodyName>|<SketchName>|<ConstraintIndex>
+  FTR|<BodyName>|<FeatureName>|<PropName>
+
+Column B must contain a spreadsheet alias for each parameter row (typically created
+with the modified EasyAlias macro). The expression set will look like:
+
+  <SpreadsheetName>.<Alias>
+
+Notes:
+- No selection required.
+- Bodies contained inside an Assembly are ignored.
+- Safe spreadsheet reads are used because FreeCAD may throw ValueError on cell
+  addresses that don't exist yet (ex: C1).
+
+The summary popup is kept (non-debug): it reports bind counts and skip reasons.
+"""
+
+import traceback
+import FreeCAD as App
+from PySide import QtGui
+
+
+# --------------------------- SETTINGS ---------------------------
+
+SPREADSHEET_NAME = "Populated_Spreadsheet"  # Spreadsheet object *Name* (not Label)
+ID_COL = "C"                                # Stable IDs column
+VALUE_COL = "B"                             # Aliased value cells column
+
+MAX_ROWS_SCAN = 5000
+STOP_AFTER_EMPTY_ID_ROWS = 25               # stop after this many consecutive empty ID rows *after* IDs begin
+
+# ----------------------------------------------------------------
+
+
+def cell_addr(col: str, row: int) -> str:
+    return f"{col}{row}"
+
+
+def safe_get(sheet, addr: str, default=""):
+    """Spreadsheet.get() can throw on missing cells (ex: C1). Treat missing as empty."""
+    try:
+        v = sheet.get(addr)
+        return default if v is None else v
+    except Exception:
+        return default
+
+
+def safe_get_contents(sheet, addr: str, default=""):
+    """Spreadsheet.getContents() is usually safe, but still guard it."""
+    try:
+        v = sheet.getContents(addr)
+        return default if v is None else v
+    except Exception:
+        return default
+
+
+def cell_text(sheet, addr: str) -> str:
+    """Best-effort cell read as trimmed text; missing/empty -> ''."""
+    txt = str(safe_get_contents(sheet, addr, "")).strip()
+    if txt:
+        return txt
+    return str(safe_get(sheet, addr, "")).strip()
+
+
+def normalize_id(text: str) -> str:
+    """
+    Spreadsheet cells may contain a leading apostrophe for literal text:
+      'SKC|Body001|Sketch002|8
+    Strip that and normalize common “smart quotes”.
+    """
+    s = (text or "").strip()
+    if s.startswith("'"):
+        s = s[1:].strip()
+    return s.replace("“", '"').replace("”", '"').replace("’", "'")
+
+
+def get_alias(sheet, addr: str):
+    """Return the alias for a cell address (ex: 'B12') or None if no alias."""
+    for meth in ("getAlias", "GetAlias", "getCellAlias", "getAliasOfCell"):
+        if hasattr(sheet, meth):
+            try:
+                alias = getattr(sheet, meth)(addr)
+                if alias:
+                    return str(alias).strip()
+            except Exception:
+                pass
+
+    # Some versions expose aliases via dict-like attributes
+    for attr in ("Aliases", "aliases", "Alias", "alias"):
+        if hasattr(sheet, attr):
+            try:
+                d = getattr(sheet, attr)
+                if isinstance(d, dict):
+                    if addr in d and d[addr]:
+                        return str(d[addr]).strip()
+                    for k, v in d.items():
+                        if v == addr and k:
+                            return str(k).strip()
+            except Exception:
+                pass
+
+    return None
+
+
+def is_assembly_container(obj) -> bool:
+    try:
+        return "assembly" in (obj.TypeId or "").lower()
+    except Exception:
+        return False
+
+
+def has_assembly_ancestor(obj) -> bool:
+    """Walk InList upward and detect whether any ancestor looks like an Assembly container."""
+    visited = set()
+    stack = list(getattr(obj, "InList", []) or [])
+    while stack:
+        parent = stack.pop()
+        if parent is None:
+            continue
+        key = getattr(parent, "Name", None) or id(parent)
+        if key in visited:
+            continue
+        visited.add(key)
+        if is_assembly_container(parent):
+            return True
+        stack.extend(list(getattr(parent, "InList", []) or []))
+    return False
+
+
+def bind():
+    doc = App.ActiveDocument
+    if not doc:
+        QtGui.QMessageBox.critical(None, "Error", "No active document.")
+        return
+
+    sheet = doc.getObject(SPREADSHEET_NAME)
+    if not sheet:
+        sheets = [o for o in doc.Objects if o and o.isDerivedFrom("Spreadsheet::Sheet")]
+        listing = "\n".join([f"{s.Name} -> {s.Label}" for s in sheets]) or "(none)"
+        QtGui.QMessageBox.critical(
+            None,
+            "Error",
+            f"Spreadsheet '{SPREADSHEET_NAME}' not found by internal Name.\n\nAvailable:\n{listing}",
+        )
+        return
+
+    sheet_ref = sheet.Name  # expressions reference spreadsheet object *Name*
+
+    total_ids = 0
+    bound = 0
+
+    skipped_no_alias = 0
+    skipped_bad_id = 0
+    skipped_missing = 0
+    setexpr_fail = 0
+
+    empty = 0
+    for row in range(1, MAX_ROWS_SCAN + 1):
+        sid = normalize_id(cell_text(sheet, cell_addr(ID_COL, row)))
+
+        if not sid:
+            empty += 1
+            if total_ids > 0 and empty >= STOP_AFTER_EMPTY_ID_ROWS:
+                break
+            continue
+
+        empty = 0
+        total_ids += 1
+
+        alias = get_alias(sheet, cell_addr(VALUE_COL, row))
+        if not alias:
+            skipped_no_alias += 1
+            continue
+
+        expr = f"{sheet_ref}.{alias}"
+
+        parts = [p.strip() for p in sid.split("|")]
+        tag = parts[0].upper() if parts else ""
+
+        # --- Sketch constraint ---
+        if tag == "SKC":
+            if len(parts) != 4:
+                skipped_bad_id += 1
+                continue
+
+            _, body_name, sketch_name, idx_str = parts
+            try:
+                idx = int(idx_str)
+            except Exception:
+                skipped_bad_id += 1
+                continue
+
+            body = doc.getObject(body_name)
+            sketch = doc.getObject(sketch_name)
+
+            if not body or getattr(body, "TypeId", "") != "PartDesign::Body":
+                skipped_missing += 1
+                continue
+            if has_assembly_ancestor(body):
+                continue
+            if not sketch or getattr(sketch, "TypeId", "") != "Sketcher::SketchObject":
+                skipped_missing += 1
+                continue
+
+            try:
+                sketch.setExpression(f"Constraints[{idx}]", expr)
+                bound += 1
+            except Exception:
+                setexpr_fail += 1
+
+        # --- Feature property ---
+        elif tag == "FTR":
+            if len(parts) != 4:
+                skipped_bad_id += 1
+                continue
+
+            _, body_name, feat_name, prop = parts
+
+            body = doc.getObject(body_name)
+            feat = doc.getObject(feat_name)
+
+            if not body or getattr(body, "TypeId", "") != "PartDesign::Body":
+                skipped_missing += 1
+                continue
+            if has_assembly_ancestor(body):
+                continue
+            if not feat or not hasattr(feat, prop):
+                skipped_missing += 1
+                continue
+
+            try:
+                feat.setExpression(prop, expr)
+                bound += 1
+            except Exception:
+                setexpr_fail += 1
+
+        # Ignore BODY|... and unknown tags
+        else:
+            continue
+
+    try:
+        doc.recompute()
+    except Exception:
+        pass
+
+    QtGui.QMessageBox.information(
+        None,
+        "Parameterize Complete",
+        f"Spreadsheet: {sheet.Name} (Label: {sheet.Label})\n\n"
+        f"Total ID rows scanned: {total_ids}\n"
+        f"Bound: {bound}\n\n"
+        f"Skipped (no alias in {VALUE_COL}): {skipped_no_alias}\n"
+        f"Skipped (bad ID format): {skipped_bad_id}\n"
+        f"Skipped (missing object/prop): {skipped_missing}\n"
+        f"Failed (setExpression): {setexpr_fail}",
+    )
+
+
+try:
+    bind()
+except Exception:
+    QtGui.QMessageBox.critical(None, "Macro Exception", traceback.format_exc())

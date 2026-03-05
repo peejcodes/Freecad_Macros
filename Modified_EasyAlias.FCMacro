@@ -1,0 +1,221 @@
+# -*- coding: utf-8 -*-
+"""
+EasyAlias.FCMacro (modified)
+
+Purpose:
+- Create Spreadsheet aliases for Column B using text from Column A.
+- No cell selection required: processes the entire Column A (up to the last used row).
+
+Rules:
+- Alias source: A{row}
+- Alias target: B{row}
+- Only set an alias if BOTH A{row} and B{row} contain something.
+- Aliases are sanitized to valid FreeCAD alias format:
+    * Letters/digits/underscore only
+    * Must start with a letter
+    * Invalid characters are removed/replaced
+- Optional custom alias: if A cell contains "(MyAlias)" anywhere, that inside-parens value wins.
+
+Behavior:
+- Uses selected spreadsheet(s). If none selected and exactly one spreadsheet exists, uses it.
+"""
+
+import re
+import FreeCAD as App
+from PySide import QtGui
+
+try:
+    import FreeCADGui as Gui
+except Exception:
+    Gui = None
+
+__title__ = "EasyAlias (modified)"
+__author__ = "TheMarkster and rosta (modified)"
+__url__ = "https://wiki.freecad.org/Macro_EasyAlias"
+__Wiki__ = "https://wiki.freecad.org/Macro_EasyAlias"
+__date__ = "2026.02.28"
+__version__ = __date__
+
+CUSTOM_ALIAS_RE = re.compile(r".*\((.*)\)")
+VALID_ALIAS_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+
+REPLACEMENTS = {
+    " ": "_",
+    ".": "_",
+    "ä": "ae",
+    "ö": "oe",
+    "ü": "ue",
+    "Ä": "Ae",
+    "Ö": "Oe",
+    "Ü": "Ue",
+    "ß": "ss",
+    "'": "",
+}
+
+
+def get_spreadsheets():
+    """Return a set of Spreadsheet::Sheet objects to process."""
+    spreadsheets = set()
+
+    if Gui:
+        for selected in Gui.Selection.getSelection():
+            if selected.TypeId == "Spreadsheet::Sheet":
+                spreadsheets.add(selected)
+            elif selected.TypeId == "App::Link":
+                linked = selected.LinkedObject
+                if linked and linked.TypeId == "Spreadsheet::Sheet":
+                    spreadsheets.add(linked)
+
+    if spreadsheets:
+        return spreadsheets
+
+    doc = App.ActiveDocument
+    if not doc:
+        return set()
+
+    all_sheets = [obj for obj in doc.Objects if obj and obj.isDerivedFrom("Spreadsheet::Sheet")]
+    if len(all_sheets) == 1:
+        return set(all_sheets)
+
+    return set()
+
+
+def apply_replacements(text: str) -> str:
+    for ch, rep in REPLACEMENTS.items():
+        text = text.replace(ch, rep)
+    return text
+
+
+def sanitize_alias(text: str):
+    """
+    Convert arbitrary text to a valid spreadsheet alias.
+    Returns alias string or None if no valid alias can be produced.
+    """
+    if text is None:
+        return None
+
+    text = str(text).strip()
+    if not text:
+        return None
+
+    # Custom alias between parentheses, anywhere in the string
+    m = CUSTOM_ALIAS_RE.match(text)
+    if m:
+        text = m.group(1).strip()
+
+    text = apply_replacements(text)
+
+    # Replace invalid characters with underscores
+    text = re.sub(r"[^A-Za-z0-9_]+", "_", text)
+    text = re.sub(r"_+", "_", text).strip("_")
+
+    if not text:
+        return None
+
+    # Must start with a letter
+    if not re.match(r"^[A-Za-z]", text):
+        text = "a" + text
+
+    text = re.sub(r"[^A-Za-z0-9_]+", "_", text)
+    text = re.sub(r"_+", "_", text).strip("_")
+
+    if not text or not VALID_ALIAS_RE.match(text):
+        return None
+
+    return text
+
+
+def cell_has_content(sheet, addr: str) -> bool:
+    """True if the spreadsheet cell has non-whitespace contents."""
+    try:
+        return bool((sheet.getContents(addr) or "").strip())
+    except Exception:
+        return False
+
+
+def cell_text(sheet, addr: str) -> str:
+    """Read a cell as text (best-effort)."""
+    try:
+        return str(sheet.get(addr))
+    except Exception:
+        return str(sheet.getContents(addr) or "")
+
+
+def find_last_used_row_in_col_a(sheet, max_rows=10000, stop_after_blank=50) -> int:
+    """
+    Scan Column A to find the last non-empty row.
+    Stops after stop_after_blank consecutive empty cells.
+    """
+    blanks = 0
+    last_used = 0
+    for r in range(1, max_rows + 1):
+        if cell_has_content(sheet, f"A{r}"):
+            blanks = 0
+            last_used = r
+        else:
+            blanks += 1
+            if blanks >= stop_after_blank:
+                break
+    return last_used
+
+
+def main():
+    sheets = get_spreadsheets()
+    if not sheets:
+        QtGui.QMessageBox.critical(
+            None,
+            "Error",
+            "No spreadsheet selected.\n"
+            "Select one (or ensure there is exactly one spreadsheet in the document).",
+        )
+        return
+
+    for sheet in sheets:
+        last_row = find_last_used_row_in_col_a(sheet)
+
+        for r in range(1, last_row + 1):
+            a_addr = f"A{r}"
+            b_addr = f"B{r}"
+
+            # Only alias rows where A and B both have content
+            if not cell_has_content(sheet, a_addr):
+                continue
+            if not cell_has_content(sheet, b_addr):
+                continue
+
+            alias = sanitize_alias(cell_text(sheet, a_addr))
+            if not alias:
+                continue
+
+            try:
+                sheet.setAlias(b_addr, alias)
+            except Exception:
+                # Provide a helpful error when an alias is already used or invalid
+                in_use_at = None
+                try:
+                    in_use_at = sheet.getCellFromAlias(alias)
+                except Exception:
+                    pass
+
+                if in_use_at:
+                    extra = (
+                        f"<br><br><b>Alias</b> <i>{alias}</i><b> is already in use at {in_use_at}; "
+                        "duplicate aliases are not allowed.</b>"
+                    )
+                else:
+                    extra = (
+                        "<br><br><b>Alias could not be set.</b> "
+                        "(Sanitization should remove invalid characters; this may be a FreeCAD constraint.)"
+                    )
+
+                QtGui.QMessageBox.critical(
+                    None,
+                    "Error",
+                    f"Unable to set alias <i>{alias}</i> at cell {b_addr}"
+                    f"<br>in spreadsheet <i>{sheet.FullName}</i>.{extra}",
+                )
+
+    App.ActiveDocument.recompute()
+
+
+main()

@@ -1,0 +1,284 @@
+# -*- coding: utf-8 -*-
+"""
+Populate_Spreadsheet.FCMacro
+FreeCAD 1.0.2+
+
+Populates (or creates) a spreadsheet with parametric dimensions pulled from all
+PartDesign Bodies in the active document (excluding bodies contained in an Assembly).
+
+Output layout:
+  Column A: Human-readable label
+  Column B: Value in mm (numeric text)
+  Column C: Stable machine-readable ID used by the bind macro
+
+Stable ID formats:
+  BODY|<BodyName>
+  SKC|<BodyName>|<SketchName>|<ConstraintIndex>
+  FTR|<BodyName>|<FeatureName>|<PropName>
+
+Notes:
+- Sketch constraints included: driving dimensional constraints only.
+- Pad/Pocket properties included: Length, Length2, Offset.
+- Bodies are separated by blank rows.
+"""
+
+import FreeCAD as App
+
+try:
+    import FreeCADGui as Gui
+except Exception:
+    Gui = None
+
+
+# --------------------------- SETTINGS ---------------------------
+
+SPREADSHEET_NAME = "Populated_Spreadsheet"  # Spreadsheet object *Name* (not Label)
+
+LABEL_COL = "A"
+VALUE_COL = "B"
+ID_COL = "C"
+
+CLEAR_EXISTING = True
+CLEAR_ROWS = 3000
+
+BODY_GAP_ROWS = 3
+
+INCLUDE_SKETCH_CONSTRAINTS = True
+INCLUDE_PAD_POCKET_DIMS = True
+
+# ----------------------------------------------------------------
+
+
+# Dimensional Sketcher constraints (i.e. constraints with a numeric datum)
+DIMENSIONAL_TYPES = {
+    "Distance",
+    "DistanceX",
+    "DistanceY",
+    "Radius",
+    "Diameter",
+    "Angle",
+    "AngleViaPoint",
+    "SnellsLaw",
+}
+
+PAD_POCKET_TYPE_IDS = ("PartDesign::Pad", "PartDesign::Pocket")
+PAD_POCKET_PROPS = ("Length", "Length2", "Offset")  # angles intentionally excluded
+
+
+def cell_addr(col: str, row: int) -> str:
+    return f"{col}{row}"
+
+
+def to_mm(value):
+    """Convert a FreeCAD Quantity-like value (or numeric) to float mm; return None if not convertible."""
+    try:
+        if hasattr(value, "getValueAs"):
+            return float(value.getValueAs("mm"))
+        return float(value)
+    except Exception:
+        return None
+
+
+def is_assembly_container(obj) -> bool:
+    """Heuristic: treat any container whose TypeId contains 'Assembly' as an Assembly container."""
+    try:
+        return "assembly" in (obj.TypeId or "").lower()
+    except Exception:
+        return False
+
+
+def has_assembly_ancestor(obj) -> bool:
+    """Walk InList upward and detect whether any ancestor looks like an Assembly container."""
+    visited = set()
+    stack = list(getattr(obj, "InList", []) or [])
+    while stack:
+        parent = stack.pop()
+        if parent is None:
+            continue
+        key = getattr(parent, "Name", None) or id(parent)
+        if key in visited:
+            continue
+        visited.add(key)
+        if is_assembly_container(parent):
+            return True
+        stack.extend(list(getattr(parent, "InList", []) or []))
+    return False
+
+
+def get_or_create_spreadsheet(doc: App.Document, name: str):
+    sheet = doc.getObject(name)
+    if sheet is None:
+        sheet = doc.addObject("Spreadsheet::Sheet", name)
+    return sheet
+
+
+def clear_sheet(sheet, rows: int):
+    """Clear configured columns for the first N rows."""
+    for r in range(1, rows + 1):
+        sheet.set(cell_addr(LABEL_COL, r), "")
+        sheet.set(cell_addr(VALUE_COL, r), "")
+        sheet.set(cell_addr(ID_COL, r), "")
+
+
+def iter_bodies(doc: App.Document):
+    """Yield PartDesign Bodies that are not contained inside an Assembly."""
+    for obj in doc.Objects:
+        if obj and getattr(obj, "TypeId", "") == "PartDesign::Body":
+            if has_assembly_ancestor(obj):
+                continue
+            yield obj
+
+
+def collect_sketch_constraints(body):
+    """
+    Collect driving dimensional constraints from sketches in the body.
+
+    Returns: list[(label, value_mm, stable_id)]
+      label:  BodyLabel | SketchLabel | ConstraintLabel
+      stable_id: SKC|BodyName|SketchName|ConstraintIndex
+    """
+    out = []
+    for feat in list(getattr(body, "Group", []) or []):
+        if not feat or getattr(feat, "TypeId", "") != "Sketcher::SketchObject":
+            continue
+
+        sketch = feat
+        constraints = list(getattr(sketch, "Constraints", []) or [])
+        seen = {}  # de-dup repeated constraint labels within this sketch
+
+        for i, c in enumerate(constraints):
+            try:
+                ctype = getattr(c, "Type", "")
+                if ctype not in DIMENSIONAL_TYPES:
+                    continue
+                if hasattr(c, "IsDriving") and not c.IsDriving:
+                    continue
+
+                try:
+                    label = sketch.getConstraintLabel(i) or ""
+                except Exception:
+                    label = ""
+
+                if not label:
+                    cname = getattr(c, "Name", "") or ""
+                    label = cname if cname else ctype
+
+                base = label.strip()
+                count = seen.get(base, 0) + 1
+                seen[base] = count
+                label = f"{base} #{count}" if count > 1 else base
+
+                try:
+                    q = sketch.getDatum(i)
+                except Exception:
+                    q = getattr(c, "Value", None)
+
+                vmm = to_mm(q)
+                if vmm is None:
+                    continue
+
+                pretty = f"{body.Label} | {sketch.Label} | {label}"
+                stable_id = f"SKC|{body.Name}|{sketch.Name}|{i}"
+                out.append((pretty, vmm, stable_id))
+            except Exception:
+                # skip any constraint we can't safely process
+                continue
+
+    return out
+
+
+def collect_pad_pocket_dims(body):
+    """
+    Collect key numeric properties from Pad/Pocket features in the body.
+
+    Returns: list[(label, value_mm, stable_id)]
+      label:  BodyLabel | FeatureLabel | PropName
+      stable_id: FTR|BodyName|FeatureName|PropName
+    """
+    out = []
+    for feat in list(getattr(body, "Group", []) or []):
+        if not feat:
+            continue
+        if getattr(feat, "TypeId", "") not in PAD_POCKET_TYPE_IDS:
+            continue
+
+        for prop in PAD_POCKET_PROPS:
+            if not hasattr(feat, prop):
+                continue
+            try:
+                vmm = to_mm(getattr(feat, prop))
+                if vmm is None:
+                    continue
+
+                pretty = f"{body.Label} | {feat.Label} | {prop}"
+                stable_id = f"FTR|{body.Name}|{feat.Name}|{prop}"
+                out.append((pretty, vmm, stable_id))
+            except Exception:
+                continue
+
+    return out
+
+
+def populate_spreadsheet():
+    doc = App.ActiveDocument
+    if doc is None:
+        raise RuntimeError("No active document.")
+
+    sheet = get_or_create_spreadsheet(doc, SPREADSHEET_NAME)
+
+    if CLEAR_EXISTING:
+        clear_sheet(sheet, CLEAR_ROWS)
+
+    row = 1
+    bodies = list(iter_bodies(doc))
+
+    for i, body in enumerate(bodies):
+        # Body header row
+        sheet.set(cell_addr(LABEL_COL, row), f"Body: {body.Label}")
+        sheet.set(cell_addr(VALUE_COL, row), "")
+        sheet.set(cell_addr(ID_COL, row), f"BODY|{body.Name}")
+        row += 1
+
+        entries = []
+        if INCLUDE_SKETCH_CONSTRAINTS:
+            entries.extend(collect_sketch_constraints(body))
+        if INCLUDE_PAD_POCKET_DIMS:
+            entries.extend(collect_pad_pocket_dims(body))
+
+        for label, vmm, stable_id in entries:
+            sheet.set(cell_addr(LABEL_COL, row), label)
+            sheet.set(cell_addr(VALUE_COL, row), f"{vmm:.6g}")
+            sheet.set(cell_addr(ID_COL, row), stable_id)
+            row += 1
+
+        if i < len(bodies) - 1:
+            row += BODY_GAP_ROWS
+
+    doc.recompute()
+
+
+class PopulateSpreadsheetWithIDsCommand:
+    def GetResources(self):
+        return {
+            "Pixmap": "",
+            "MenuText": "Populate Spreadsheet (with IDs)",
+            "ToolTip": (
+                "Populate a spreadsheet from all PartDesign Bodies (excluding assembly-contained bodies).\n"
+                "Writes label (A), value in mm (B), stable ID (C)."
+            ),
+        }
+
+    def IsActive(self):
+        return App.ActiveDocument is not None
+
+    def Activated(self):
+        populate_spreadsheet()
+
+
+def install_command():
+    if Gui:
+        Gui.addCommand("PopulateSpreadsheetWithIDs", PopulateSpreadsheetWithIDsCommand())
+
+
+install_command()
+populate_spreadsheet()
